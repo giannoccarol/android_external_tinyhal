@@ -211,6 +211,7 @@ struct config_mgr {
     pthread_mutex_t lock;
 
     struct mixer    *mixer;
+    unsigned int    mixer_card_number;
 
     uint32_t        supported_output_devices;
     uint32_t        supported_input_devices;
@@ -2656,6 +2657,7 @@ static int parse_mixer_start(struct parse_state *state)
     }
 
     state->mixer_card_number = card;
+    state->cm->mixer_card_number = card;
 
     return 0;
 }
@@ -3031,6 +3033,11 @@ fail:
 /*********************************************************************
  * Initialization
  *********************************************************************/
+
+unsigned int get_mixer_card_number( const struct config_mgr *cm )
+{
+    return cm->mixer_card_number;
+}
 
 struct config_mgr *init_audio_config(const char *config_file_name)
 {
