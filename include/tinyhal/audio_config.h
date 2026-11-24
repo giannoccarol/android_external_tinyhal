@@ -118,6 +118,9 @@ void free_audio_config( struct config_mgr *cm );
 /** Get libtinyalsa mixer backing this config_mgr instance */
 struct mixer *get_mixer( const struct config_mgr *cm );
 
+/** Get the number of the sound card the mixer belongs to */
+unsigned int get_mixer_card_number( const struct config_mgr *cm );
+
 /** Return list of all supported input devices */
 uint32_t get_supported_input_devices( struct config_mgr *cm );
 

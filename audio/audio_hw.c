@@ -23,11 +23,15 @@
 /*#define LOG_NDEBUG 0*/
 
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <sys/ioctl.h>
 #include <sys/time.h>
+#include <unistd.h>
 
 #include <cutils/log.h>
 #include <cutils/properties.h>
@@ -41,6 +45,7 @@
 #include <system/audio.h>
 
 #include <tinyalsa/asoundlib.h>
+#include <sound/asound.h>
 
 #ifdef TINYHAL_COMPRESS_PLAYBACK
 #include <sound/compress_params.h>
@@ -2422,9 +2427,74 @@ static int adev_close(hw_device_t *device)
     return 0;
 }
 
+/*
+ * The sound card can go away under us, for instance when the DSP that runs
+ * it restarts. The kernel then waits for every open file of the card to be
+ * closed before it can let go of it, and this HAL keeps its mixer and PCMs
+ * open, with handles to the old card cached everywhere. Watch the card's
+ * control device and, once the card is gone, exit: that closes everything,
+ * and init starts the HAL again (and audioserver with it), on the new card.
+ */
+static void *card_monitor(void *arg)
+{
+    unsigned int card = (unsigned int)(uintptr_t)arg;
+    char path[32];
+    int subscribe = 1;
+    int fd;
+
+    snprintf(path, sizeof(path), "/dev/snd/controlC%u", card);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        ALOGE("Cannot watch %s: %s", path, strerror(errno));
+        return NULL;
+    }
+
+    /* Only a subscribed control file is woken up when the card disconnects */
+    if (ioctl(fd, SNDRV_CTL_IOCTL_SUBSCRIBE_EVENTS, &subscribe) < 0) {
+        ALOGE("Cannot subscribe to %s: %s", path, strerror(errno));
+        close(fd);
+        return NULL;
+    }
+
+    for (;;) {
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        struct snd_ctl_event event;
+
+        if (poll(&pfd, 1, -1) < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            ALOGE("poll(%s): %s", path, strerror(errno));
+            break;
+        }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            ALOGE("Sound card %u disconnected, restarting", card);
+            _exit(EXIT_FAILURE);
+        }
+        /* Control changes: drain them */
+        if ((pfd.revents & POLLIN) && read(fd, &event, sizeof(event)) < 0 && errno != EAGAIN) {
+            if (errno == ENODEV) {
+                ALOGE("Sound card %u disconnected, restarting", card);
+                _exit(EXIT_FAILURE);
+            }
+            ALOGE("read(%s): %s", path, strerror(errno));
+            break;
+        }
+    }
+
+    close(fd);
+    return NULL;
+}
+
+/* The sound card may still be on its way, for instance while its DSP boots */
+#define CARD_WAIT_MS    30000
+#define CARD_RETRY_MS   500
+
 static int adev_open(const hw_module_t *module, const char *name,
                      hw_device_t **device)
 {
+    pthread_t monitor;
+    int waited;
     struct audio_device *adev;
     char file_name[80];
     char property[PROPERTY_VALUE_MAX];
@@ -2463,11 +2533,26 @@ static int adev_open(const hw_module_t *module, const char *name,
     snprintf(file_name, sizeof(file_name), "%s/audio.%s.xml", ETC_PATH, property);
 
     ALOGV("Reading configuration from %s\n", file_name);
-    adev->cm = init_audio_config(file_name);
+    for (waited = 0;; waited += CARD_RETRY_MS) {
+        adev->cm = init_audio_config(file_name);
+        if (adev->cm || waited >= CARD_WAIT_MS) {
+            break;
+        }
+        if (waited == 0) {
+            ALOGW("Failed to open config file %s (%d), waiting for the sound card",
+                  file_name, -errno);
+        }
+        usleep(CARD_RETRY_MS * 1000);
+    }
     if (!adev->cm) {
         ret = -errno;
         ALOGE("Failed to open config file %s (%d)", file_name, ret);
         goto fail;
+    }
+
+    if (pthread_create(&monitor, NULL, card_monitor,
+                       (void *)(uintptr_t)get_mixer_card_number(adev->cm)) == 0) {
+        pthread_detach(monitor);
     }
 
     adev->global_stream = get_named_stream(adev->cm, "global");
