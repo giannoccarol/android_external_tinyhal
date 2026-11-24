@@ -467,7 +467,7 @@ static int ctl_open(struct config_mgr *cm, struct ctl *pctl)
         return -ENOENT;
     }
 
-    val_str_len = strlen(val_str);
+    val_str_len = val_str ? strlen(val_str) : 0;
 
     ctl_type = mixer_ctl_get_type(ctl);
     switch(ctl_type) {
@@ -582,7 +582,16 @@ static void apply_ctls_l(struct config_mgr *cm, struct ctl *pctl, const int ctl_
                                         mixer_ctl_get_name(ctl),
                                         vnum);
 
-                if ((pctl->index == 0) && (pctl->array_count == vnum)) {
+                if (!pctl->array_count) {
+                    /* no data for it (see make_byte_work_buffer) */
+                    err = 0;
+                } else if (mixer_ctl_is_access_tlv_rw(ctl)) {
+                    /*
+                     * A TLV byte control takes a message of its own
+                     * length, not a register array to merge into
+                     */
+                    err = mixer_ctl_set_array(ctl, pctl->value.data, pctl->array_count);
+                } else if ((pctl->index == 0) && (pctl->array_count == vnum)) {
                     err = mixer_ctl_set_array(ctl, pctl->value.data, pctl->array_count);
                 } else {
                     /* read-modify-write */
@@ -1714,6 +1723,17 @@ static int make_byte_work_buffer(struct ctl *c,
 
     if (c->data_file_name) {
         ret = get_value_from_file(c, buffer_size);
+        if (ret == -EIO) {
+            /*
+             * Data that is not there (e.g. calibration that was not
+             * installed) leaves the control alone rather than failing
+             * the whole configuration.
+             */
+            ALOGW("No data for ctl '%s', it will not be set", c->name);
+            c->array_count = 0;
+            c->value.data = NULL;
+            ret = 0;
+        }
     } else {
         ret = make_byte_array(c, buffer_size);
     }
