@@ -2365,8 +2365,35 @@ static int adev_init_check(const struct audio_hw_device *dev)
     return 0;
 }
 
+/*
+ * Call volume: the "voice_volume" use-case of the global stream, with a case
+ * per step "0".."N" (the global constant "voice_volume_max_step"). As the
+ * Qualcomm HAL, the loudest volume is step 0.
+ */
 static int adev_set_voice_volume(struct audio_hw_device *dev, float volume)
 {
+    struct audio_device *adev = (struct audio_device *)dev;
+    uint32_t max_step;
+    char step[12];
+    int vol;
+
+    if (!adev->global_stream ||
+        get_stream_constant_uint32(adev->global_stream, "voice_volume_max_step", &max_step)) {
+        return 0;
+    }
+
+    if (volume < 0.0f) {
+        volume = 0.0f;
+    } else if (volume > 1.0f) {
+        volume = 1.0f;
+    }
+    vol = 100 - lrintf(volume * 100.0f);
+    snprintf(step, sizeof(step), "%d", (int)(vol * max_step * 0.01 + 0.5));
+    ALOGV("voice volume %f: step %s", volume, step);
+
+    if (apply_use_case(adev->global_stream, "voice_volume", step)) {
+        ALOGE("no voice_volume case %s", step);
+    }
     return 0;
 }
 
