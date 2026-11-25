@@ -127,7 +127,18 @@ struct audio_device {
     int rotation;
     uint32_t stereo_delay_us;
     struct stream_out_pcm *pcm_out; /* the PCM output, for a restart */
+
+    /* call device for the vendor's call audio service, from mode + routing */
+    audio_mode_t mode;
+    uint32_t out_devices;
+    char call_device[16];
 };
+
+/* The stereo speakers setting, kept across a restart of the HAL */
+#define STEREO_STATE_FILE "/data/vendor/audio/hal/stereo_speaker"
+
+/* Where a circuit-switched call plays, for the vendor's call audio service */
+#define CALL_DEVICE_PROPERTY "vendor.audio.call_device"
 
 
 typedef void(*out_close_fn)(struct audio_stream_out *);
@@ -361,6 +372,7 @@ static bool stereo_start_out(struct audio_device *adev, struct stream_out_pcm *o
 
     pthread_mutex_lock(&adev->stereo_lock);
     want = adev->stereo_supported && adev->stereo_enabled &&
+           adev->mode == AUDIO_MODE_NORMAL &&
            get_current_routes(out->common.hw) == AUDIO_DEVICE_OUT_SPEAKER &&
            out->common.channel_count == 2 &&
            out->common.format == AUDIO_FORMAT_PCM_16_BIT;
@@ -450,6 +462,48 @@ static void stereo_restart_out(struct audio_device *adev)
     }
 }
 
+static void stereo_save_l(const struct audio_device *adev)
+{
+    FILE *f = fopen(STEREO_STATE_FILE, "we");
+
+    if (!f) {
+        ALOGW("cannot save %s: %s", STEREO_STATE_FILE, strerror(errno));
+        return;
+    }
+    fprintf(f, "%d %d\n", adev->stereo_enabled, adev->stereo_gain);
+    fclose(f);
+}
+
+static void stereo_load(struct audio_device *adev)
+{
+    FILE *f = fopen(STEREO_STATE_FILE, "re");
+    int enabled, gain;
+
+    if (!f)
+        return;
+    if (fscanf(f, "%d %d", &enabled, &gain) == 2) {
+        adev->stereo_enabled = enabled;
+        adev->stereo_gain = gain;
+    }
+    fclose(f);
+}
+
+/*
+ * During a call, publish where its audio goes: "speaker" when Android routes
+ * the call to the loudspeaker, "handset" otherwise (and outside calls).
+ * stereo_lock held.
+ */
+static void call_device_update_l(struct audio_device *adev)
+{
+    const char *dev = adev->mode == AUDIO_MODE_IN_CALL &&
+                      (adev->out_devices & AUDIO_DEVICE_OUT_SPEAKER) ? "speaker" : "handset";
+
+    if (strcmp(dev, adev->call_device)) {
+        snprintf(adev->call_device, sizeof(adev->call_device), "%s", dev);
+        property_set(CALL_DEVICE_PROPERTY, dev);
+    }
+}
+
 /* stereo_speaker=on|off, stereo_speaker_gain=N, rotation=DEGREES */
 static void stereo_set_parameters(struct audio_device *adev, const char *kvpairs)
 {
@@ -467,10 +521,13 @@ static void stereo_set_parameters(struct audio_device *adev, const char *kvpairs
         if (on != adev->stereo_enabled) {
             adev->stereo_enabled = on;
             restart = adev->stereo_supported;
+            stereo_save_l(adev);
         }
     }
-    if (str_parms_get_str(parms, "stereo_speaker_gain", value, sizeof(value)) >= 0) {
+    if (str_parms_get_str(parms, "stereo_speaker_gain", value, sizeof(value)) >= 0 &&
+        atoi(value) != adev->stereo_gain) {
         adev->stereo_gain = atoi(value);
+        stereo_save_l(adev);
         if (adev->stereo_route_on) {
             snprintf(value, sizeof(value), "%d", adev->stereo_gain);
             apply_use_case(adev->global_stream, "stereo_gain", value);
@@ -566,6 +623,10 @@ static int out_set_parameters(struct audio_stream *stream, const char *kvpairs)
         /* the second speaker gives way before other devices take the codec */
         pthread_mutex_lock(&adev->stereo_lock);
         stereo_route_l(adev, false);
+        if (v != 0 && !(v & AUDIO_DEVICE_BIT_IN)) {
+            adev->out_devices = v;
+            call_device_update_l(adev);
+        }
         pthread_mutex_unlock(&adev->stereo_lock);
 
         apply_route(out->hw, v);
@@ -2616,6 +2677,19 @@ static int adev_set_master_volume(struct audio_hw_device *dev, float volume)
 
 static int adev_set_mode(struct audio_hw_device *dev, audio_mode_t mode)
 {
+    struct audio_device *adev = (struct audio_device *)dev;
+    bool restart;
+
+    pthread_mutex_lock(&adev->stereo_lock);
+    adev->mode = mode;
+    call_device_update_l(adev);
+    /* stereo speakers only outside calls and ringing */
+    restart = adev->stereo_route_on && mode != AUDIO_MODE_NORMAL;
+    pthread_mutex_unlock(&adev->stereo_lock);
+
+    if (restart)
+        stereo_restart_out(adev);
+
     return 0;
 }
 
@@ -2805,10 +2879,16 @@ static int adev_open(const hw_module_t *module, const char *name,
                                   &adev->stereo_gain);
         ALOGI("stereo speakers supported, earpiece delay %u us", adev->stereo_delay_us);
 
+        stereo_load(adev);
+
         /* a HAL that restarted finds the mixer as its predecessor left it */
         adev->stereo_route_on = true;
         stereo_route_l(adev, false);
     }
+
+    /* the call audio service starts on the handset unless told otherwise */
+    snprintf(adev->call_device, sizeof(adev->call_device), "handset");
+    property_set(CALL_DEVICE_PROPERTY, "handset");
 
     *device = &adev->hw_device.common;
 
