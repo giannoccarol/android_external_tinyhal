@@ -100,6 +100,8 @@ typedef struct {
 } async_common_t;
 #endif /* TINYHAL_COMPRESS_PLAYBACK */
 
+struct stream_out_pcm;
+
 struct audio_device {
     struct audio_hw_device hw_device;
 
@@ -108,6 +110,23 @@ struct audio_device {
     struct config_mgr *cm;
 
     const struct hw_stream *global_stream;
+
+    /*
+     * Stereo speakers: on a speaker route the earpiece plays one channel
+     * and the loudspeaker the other. The config's global stream has the
+     * mixer settings (use-cases "stereo_route" on/off and "stereo_gain")
+     * and the delay that lines the earpiece up with the loudspeaker.
+     * Settings arrive as parameters: stereo_speaker=on|off,
+     * stereo_speaker_gain=N and rotation=0|90|180|270.
+     */
+    pthread_mutex_t stereo_lock;
+    bool stereo_supported;
+    bool stereo_enabled;
+    bool stereo_route_on;           /* the use-case's "on" settings applied */
+    int stereo_gain;
+    int rotation;
+    uint32_t stereo_delay_us;
+    struct stream_out_pcm *pcm_out; /* the PCM output, for a restart */
 };
 
 
@@ -155,6 +174,14 @@ struct stream_out_pcm {
     int hw_channel_count;       /* Actual number of output channels */
     unsigned int frames_written;
     struct timespec timestamp;
+
+    /* stereo speakers: earpiece in the left slot, delayed; loudspeaker right */
+    bool stereo;
+    int16_t *stereo_delay;
+    size_t stereo_delay_frames;
+    size_t stereo_delay_pos;
+    int16_t *stereo_buf;
+    size_t stereo_buf_bytes;
 };
 
 #ifdef TINYHAL_COMPRESS_PLAYBACK
@@ -304,6 +331,162 @@ static int common_get_routing_param(uint32_t *vout, const char *kvpairs)
 }
 
 /*********************************************************************
+ * Stereo speakers
+ *********************************************************************/
+
+/* Apply or remove the second speaker's mixer settings; stereo_lock held */
+static void stereo_route_l(struct audio_device *adev, bool on)
+{
+    char gain[16];
+
+    if (on == adev->stereo_route_on)
+        return;
+
+    apply_use_case(adev->global_stream, "stereo_route", on ? "on" : "off");
+    adev->stereo_route_on = on;
+    if (on) {
+        snprintf(gain, sizeof(gain), "%d", adev->stereo_gain);
+        apply_use_case(adev->global_stream, "stereo_gain", gain);
+    }
+}
+
+/*
+ * Whether the PCM output, about to start, plays in stereo; the mixer
+ * settings follow. Routing a running stream to a second back end leaves
+ * that back end silent, so this only runs while the output is in standby.
+ */
+static bool stereo_start_out(struct audio_device *adev, struct stream_out_pcm *out)
+{
+    bool want;
+
+    pthread_mutex_lock(&adev->stereo_lock);
+    want = adev->stereo_supported && adev->stereo_enabled &&
+           get_current_routes(out->common.hw) == AUDIO_DEVICE_OUT_SPEAKER &&
+           out->common.channel_count == 2 &&
+           out->common.format == AUDIO_FORMAT_PCM_16_BIT;
+    stereo_route_l(adev, want);
+    pthread_mutex_unlock(&adev->stereo_lock);
+
+    out->stereo = false;
+    if (want) {
+        size_t frames = (size_t)adev->stereo_delay_us * out->common.sample_rate / 1000000;
+
+        if (frames != out->stereo_delay_frames) {
+            free(out->stereo_delay);
+            out->stereo_delay = frames ? calloc(frames, sizeof(int16_t)) : NULL;
+            out->stereo_delay_frames = out->stereo_delay ? frames : 0;
+        } else if (out->stereo_delay) {
+            memset(out->stereo_delay, 0, frames * sizeof(int16_t));
+        }
+        out->stereo_delay_pos = 0;
+        out->stereo = true;
+    }
+
+    return out->stereo;
+}
+
+/*
+ * Earpiece (PCM left slot) gets the channel on its side of the phone, by
+ * the screen rotation, delayed to match the loudspeaker amplifier; the
+ * loudspeaker (right slot) the other channel.
+ */
+static const void *stereo_process(struct audio_device *adev, struct stream_out_pcm *out,
+                                  const void *buffer, size_t bytes)
+{
+    const int16_t *in = buffer;
+    size_t frames = bytes / (2 * sizeof(int16_t)), i;
+    int ear, rotation;
+    int16_t *o;
+
+    if (bytes > out->stereo_buf_bytes) {
+        o = realloc(out->stereo_buf, bytes);
+        if (!o)
+            return buffer;
+        out->stereo_buf = o;
+        out->stereo_buf_bytes = bytes;
+    }
+    o = out->stereo_buf;
+
+    pthread_mutex_lock(&adev->stereo_lock);
+    rotation = adev->rotation;
+    pthread_mutex_unlock(&adev->stereo_lock);
+
+    /* top of the phone (earpiece) on the left at 0 and 90 degrees */
+    ear = (rotation == 180 || rotation == 270) ? 1 : 0;
+
+    for (i = 0; i < frames; i++) {
+        int16_t e = in[2 * i + ear];
+
+        if (out->stereo_delay_frames) {
+            int16_t d = out->stereo_delay[out->stereo_delay_pos];
+
+            out->stereo_delay[out->stereo_delay_pos] = e;
+            if (++out->stereo_delay_pos == out->stereo_delay_frames)
+                out->stereo_delay_pos = 0;
+            e = d;
+        }
+        o[2 * i] = e;
+        o[2 * i + 1] = in[2 * i + !ear];
+    }
+
+    return o;
+}
+
+static void do_out_pcm_standby(struct stream_out_pcm *out);
+
+/* Put the PCM output in standby so its next write sets stereo up again */
+static void stereo_restart_out(struct audio_device *adev)
+{
+    struct stream_out_pcm *out;
+
+    pthread_mutex_lock(&adev->stereo_lock);
+    out = adev->pcm_out;
+    pthread_mutex_unlock(&adev->stereo_lock);
+
+    if (out) {
+        pthread_mutex_lock(&out->common.lock);
+        do_out_pcm_standby(out);
+        pthread_mutex_unlock(&out->common.lock);
+    }
+}
+
+/* stereo_speaker=on|off, stereo_speaker_gain=N, rotation=DEGREES */
+static void stereo_set_parameters(struct audio_device *adev, const char *kvpairs)
+{
+    struct str_parms *parms = str_parms_create_str(kvpairs);
+    char value[32];
+    bool restart = false;
+
+    if (!parms)
+        return;
+
+    pthread_mutex_lock(&adev->stereo_lock);
+    if (str_parms_get_str(parms, "stereo_speaker", value, sizeof(value)) >= 0) {
+        bool on = !strcmp(value, "on") || !strcmp(value, "1") || !strcmp(value, "true");
+
+        if (on != adev->stereo_enabled) {
+            adev->stereo_enabled = on;
+            restart = adev->stereo_supported;
+        }
+    }
+    if (str_parms_get_str(parms, "stereo_speaker_gain", value, sizeof(value)) >= 0) {
+        adev->stereo_gain = atoi(value);
+        if (adev->stereo_route_on) {
+            snprintf(value, sizeof(value), "%d", adev->stereo_gain);
+            apply_use_case(adev->global_stream, "stereo_gain", value);
+        }
+    }
+    if (str_parms_get_str(parms, "rotation", value, sizeof(value)) >= 0)
+        adev->rotation = atoi(value);
+    pthread_mutex_unlock(&adev->stereo_lock);
+
+    str_parms_destroy(parms);
+
+    if (restart)
+        stereo_restart_out(adev);
+}
+
+/*********************************************************************
  * Output stream common functions
  *********************************************************************/
 
@@ -380,12 +563,20 @@ static int out_set_parameters(struct audio_stream *stream, const char *kvpairs)
     pthread_mutex_lock(&adev->lock);
 
     if (ret >= 0) {
+        /* the second speaker gives way before other devices take the codec */
+        pthread_mutex_lock(&adev->stereo_lock);
+        stereo_route_l(adev, false);
+        pthread_mutex_unlock(&adev->stereo_lock);
+
         apply_route(out->hw, v);
     }
 
     stream_invoke_usecases(out->hw, kvpairs);
 
     pthread_mutex_unlock(&adev->lock);
+
+    if (ret >= 0)
+        stereo_restart_out(adev);
 
     ALOGV("-out_set_parameters(%p)", out);
 
@@ -837,11 +1028,16 @@ static ssize_t out_pcm_write(struct audio_stream_out *stream, const void *buffer
 
     pthread_mutex_lock(&out->common.lock);
     if (out->common.standby) {
+        stereo_start_out(out->common.dev, out);
         ret = start_output_pcm(out);
         if (ret != 0) {
             goto exit;
         }
         out->common.standby = false;
+    }
+
+    if (out->stereo) {
+        buffer = stereo_process(out->common.dev, out, buffer, bytes);
     }
 
     ret = pcm_write(out->pcm, buffer, bytes);
@@ -888,7 +1084,17 @@ static int out_pcm_get_presentation_position(const struct audio_stream_out *stre
 
 static void do_close_out_pcm(struct audio_stream_out *stream)
 {
+    struct stream_out_pcm *out = (struct stream_out_pcm *)stream;
+    struct audio_device *adev = out->common.dev;
+
+    pthread_mutex_lock(&adev->stereo_lock);
+    if (adev->pcm_out == out)
+        adev->pcm_out = NULL;
+    pthread_mutex_unlock(&adev->stereo_lock);
+
     out_pcm_standby(&stream->common);
+    free(out->stereo_delay);
+    free(out->stereo_buf);
     do_close_out_common(stream);
 }
 
@@ -905,6 +1111,10 @@ static int do_init_out_pcm(struct stream_out_pcm *out,
 
     out->common.latency = (out_pcm_cfg_period_size(out) *
                 out_pcm_cfg_period_count(out) * 1000) / out->common.sample_rate;
+
+    pthread_mutex_lock(&out->common.dev->stereo_lock);
+    out->common.dev->pcm_out = out;
+    pthread_mutex_unlock(&out->common.dev->stereo_lock);
 
     return 0;
 }
@@ -2351,6 +2561,8 @@ static int adev_set_parameters(struct audio_hw_device *dev, const char *kvpairs)
         stream_invoke_usecases(adev->global_stream, kvpairs);
     }
 
+    stereo_set_parameters(adev, kvpairs);
+
     return 0;
 }
 
@@ -2583,6 +2795,20 @@ static int adev_open(const hw_module_t *module, const char *name,
     }
 
     adev->global_stream = get_named_stream(adev->cm, "global");
+
+    pthread_mutex_init(&adev->stereo_lock, NULL);
+    if (adev->global_stream &&
+        get_stream_constant_uint32(adev->global_stream, "stereo_speaker_delay_us",
+                                   &adev->stereo_delay_us) == 0) {
+        adev->stereo_supported = true;
+        get_stream_constant_int32(adev->global_stream, "stereo_speaker_gain",
+                                  &adev->stereo_gain);
+        ALOGI("stereo speakers supported, earpiece delay %u us", adev->stereo_delay_us);
+
+        /* a HAL that restarted finds the mixer as its predecessor left it */
+        adev->stereo_route_on = true;
+        stereo_route_l(adev, false);
+    }
 
     *device = &adev->hw_device.common;
 
