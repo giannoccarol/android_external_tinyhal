@@ -1899,7 +1899,8 @@ static int get_next_buffer(struct resampler_buffer_provider *buffer_provider,
     buffer->frame_count = (buffer->frame_count > rsp->frames_in)
                             ? rsp->frames_in
                             : buffer->frame_count;
-    buffer->i16 = (int16_t*)rsp->buffer + ((rsp->in_buffer_frames - rsp->frames_in));
+    buffer->i16 = (int16_t*)rsp->buffer +
+                  (rsp->in_buffer_frames - rsp->frames_in) * in->common.channel_count;
 
     return rsp->read_status;
 }
@@ -1946,9 +1947,9 @@ static int in_resampler_init(struct stream_in_pcm *in, int hw_rate,
     struct in_resampler *rsp = &in->resampler;
     int ret = 0;
 
-    rsp->in_buffer_size = hw_fragment * channels * in->common.frame_size;
-    rsp->in_buffer_frames = rsp->in_buffer_size /
-                                        (channels * in->common.frame_size);
+    /* hw_fragment is in bytes, of 16-bit samples of all the PCM's channels */
+    rsp->in_buffer_size = hw_fragment;
+    rsp->in_buffer_frames = hw_fragment / (channels * sizeof(int16_t));
     rsp->buffer = malloc(rsp->in_buffer_size);
 
     if (!rsp->buffer) {
