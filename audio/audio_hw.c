@@ -489,14 +489,34 @@ static void stereo_load(struct audio_device *adev)
 }
 
 /*
- * During a call, publish where its audio goes: "speaker" when Android routes
- * the call to the loudspeaker, "handset" otherwise (and outside calls).
- * stereo_lock held.
+ * During a call, publish where its audio goes, as Android routes it:
+ * "bluetooth", "headset", "headphones" (they have no microphone) or
+ * "speaker", otherwise "handset", as outside calls. The service falls back to
+ * the handset for a device its configuration doesn't have. stereo_lock held.
  */
+static const char *call_device_name(const struct audio_device *adev)
+{
+    if (adev->mode != AUDIO_MODE_IN_CALL) {
+        return "handset";
+    }
+    if (adev->out_devices & AUDIO_DEVICE_OUT_ALL_SCO) {
+        return "bluetooth";
+    }
+    if (adev->out_devices & AUDIO_DEVICE_OUT_WIRED_HEADSET) {
+        return "headset";
+    }
+    if (adev->out_devices & AUDIO_DEVICE_OUT_WIRED_HEADPHONE) {
+        return "headphones";
+    }
+    if (adev->out_devices & AUDIO_DEVICE_OUT_SPEAKER) {
+        return "speaker";
+    }
+    return "handset";
+}
+
 static void call_device_update_l(struct audio_device *adev)
 {
-    const char *dev = adev->mode == AUDIO_MODE_IN_CALL &&
-                      (adev->out_devices & AUDIO_DEVICE_OUT_SPEAKER) ? "speaker" : "handset";
+    const char *dev = call_device_name(adev);
 
     if (strcmp(dev, adev->call_device)) {
         snprintf(adev->call_device, sizeof(adev->call_device), "%s", dev);
@@ -2694,11 +2714,19 @@ static int adev_set_mode(struct audio_hw_device *dev, audio_mode_t mode)
     return 0;
 }
 
+/*
+ * The recordings give silence, here. A call doesn't pass through here: it
+ * takes the "voice_mic_mute" use-case of the global stream.
+ */
 static int adev_set_mic_mute(struct audio_hw_device *dev, bool state)
 {
     struct audio_device *adev = (struct audio_device *)dev;
 
     adev->mic_mute = state;
+    if (adev->global_stream &&
+        apply_use_case(adev->global_stream, "voice_mic_mute", state ? "on" : "off")) {
+        ALOGV("no voice_mic_mute use-case");
+    }
 
     return 0;
 }
