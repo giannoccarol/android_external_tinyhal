@@ -137,6 +137,9 @@ struct audio_device {
 /* The stereo speakers setting, kept across a restart of the HAL */
 #define STEREO_STATE_FILE "/data/vendor/audio/hal/stereo_speaker"
 
+/* The configuration's stream for the tracks that ask for a low latency */
+#define LOW_LATENCY_STREAM "low_latency"
+
 /* Where a circuit-switched call plays, for the vendor's call audio service */
 #define CALL_DEVICE_PROPERTY "vendor.audio.call_device"
 
@@ -154,6 +157,12 @@ struct stream_out_common {
     pthread_mutex_t lock;
 
     bool standby;
+
+    /*
+     * The output with short buffers, next to the main one: calls and the
+     * second speaker follow the main one
+     */
+    bool low_latency;
 
     /*
      * Stream parameters as seen by AudioFlinger
@@ -397,6 +406,50 @@ static bool stereo_start_out(struct audio_device *adev, struct stream_out_pcm *o
     return out->stereo;
 }
 
+static int16_t *stereo_get_buf(struct stream_out_pcm *out, size_t bytes)
+{
+    if (bytes > out->stereo_buf_bytes) {
+        int16_t *buf = realloc(out->stereo_buf, bytes);
+
+        if (!buf)
+            return NULL;
+        out->stereo_buf = buf;
+        out->stereo_buf_bytes = bytes;
+    }
+
+    return out->stereo_buf;
+}
+
+/*
+ * While the second speaker is on, the loudspeaker plays the right slot only:
+ * the low latency output puts both of its channels there.
+ */
+static const void *stereo_mix(struct audio_device *adev, struct stream_out_pcm *out,
+                              const void *buffer, size_t bytes)
+{
+    const int16_t *in = buffer;
+    size_t frames = bytes / (2 * sizeof(int16_t)), i;
+    int16_t *o;
+    bool on;
+
+    pthread_mutex_lock(&adev->stereo_lock);
+    on = adev->stereo_route_on;
+    pthread_mutex_unlock(&adev->stereo_lock);
+
+    if (!on || out->common.channel_count != 2 ||
+        out->common.format != AUDIO_FORMAT_PCM_16_BIT)
+        return buffer;
+
+    o = stereo_get_buf(out, bytes);
+    if (!o)
+        return buffer;
+
+    for (i = 0; i < frames; i++)
+        o[2 * i] = o[2 * i + 1] = (in[2 * i] + in[2 * i + 1]) / 2;
+
+    return o;
+}
+
 /*
  * Earpiece (PCM left slot) gets the channel on its side of the phone, by
  * the screen rotation, delayed to match the loudspeaker amplifier; the
@@ -410,14 +463,9 @@ static const void *stereo_process(struct audio_device *adev, struct stream_out_p
     int ear, rotation;
     int16_t *o;
 
-    if (bytes > out->stereo_buf_bytes) {
-        o = realloc(out->stereo_buf, bytes);
-        if (!o)
-            return buffer;
-        out->stereo_buf = o;
-        out->stereo_buf_bytes = bytes;
-    }
-    o = out->stereo_buf;
+    o = stereo_get_buf(out, bytes);
+    if (!o)
+        return buffer;
 
     pthread_mutex_lock(&adev->stereo_lock);
     rotation = adev->rotation;
@@ -640,14 +688,16 @@ static int out_set_parameters(struct audio_stream *stream, const char *kvpairs)
     pthread_mutex_lock(&adev->lock);
 
     if (ret >= 0) {
-        /* the second speaker gives way before other devices take the codec */
-        pthread_mutex_lock(&adev->stereo_lock);
-        stereo_route_l(adev, false);
-        if (v != 0 && !(v & AUDIO_DEVICE_BIT_IN)) {
-            adev->out_devices = v;
-            call_device_update_l(adev);
+        if (!out->low_latency) {
+            /* the second speaker gives way before other devices take the codec */
+            pthread_mutex_lock(&adev->stereo_lock);
+            stereo_route_l(adev, false);
+            if (v != 0 && !(v & AUDIO_DEVICE_BIT_IN)) {
+                adev->out_devices = v;
+                call_device_update_l(adev);
+            }
+            pthread_mutex_unlock(&adev->stereo_lock);
         }
-        pthread_mutex_unlock(&adev->stereo_lock);
 
         apply_route(out->hw, v);
     }
@@ -656,7 +706,7 @@ static int out_set_parameters(struct audio_stream *stream, const char *kvpairs)
 
     pthread_mutex_unlock(&adev->lock);
 
-    if (ret >= 0)
+    if (ret >= 0 && !out->low_latency)
         stereo_restart_out(adev);
 
     ALOGV("-out_set_parameters(%p)", out);
@@ -1109,7 +1159,8 @@ static ssize_t out_pcm_write(struct audio_stream_out *stream, const void *buffer
 
     pthread_mutex_lock(&out->common.lock);
     if (out->common.standby) {
-        stereo_start_out(out->common.dev, out);
+        if (!out->common.low_latency)
+            stereo_start_out(out->common.dev, out);
         ret = start_output_pcm(out);
         if (ret != 0) {
             goto exit;
@@ -1117,7 +1168,9 @@ static ssize_t out_pcm_write(struct audio_stream_out *stream, const void *buffer
         out->common.standby = false;
     }
 
-    if (out->stereo) {
+    if (out->common.low_latency) {
+        buffer = stereo_mix(out->common.dev, out, buffer, bytes);
+    } else if (out->stereo) {
         buffer = stereo_process(out->common.dev, out, buffer, bytes);
     }
 
@@ -1193,9 +1246,11 @@ static int do_init_out_pcm(struct stream_out_pcm *out,
     out->common.latency = (out_pcm_cfg_period_size(out) *
                 out_pcm_cfg_period_count(out) * 1000) / out->common.sample_rate;
 
-    pthread_mutex_lock(&out->common.dev->stereo_lock);
-    out->common.dev->pcm_out = out;
-    pthread_mutex_unlock(&out->common.dev->stereo_lock);
+    if (!out->common.low_latency) {
+        pthread_mutex_lock(&out->common.dev->stereo_lock);
+        out->common.dev->pcm_out = out;
+        pthread_mutex_unlock(&out->common.dev->stereo_lock);
+    }
 
     return 0;
 }
@@ -2444,7 +2499,13 @@ static int adev_open_output_stream_v3(struct audio_hw_device *dev,
           config->format, config->channel_mask, config->sample_rate, flags);
 
     devices &= AUDIO_DEVICE_OUT_ALL;
-    const struct hw_stream *hw = get_stream(adev->cm, devices, flags, config);
+
+    const bool low_latency = (flags & AUDIO_OUTPUT_FLAG_FAST) &&
+                             !(flags & AUDIO_OUTPUT_FLAG_PRIMARY) &&
+                             audio_is_linear_pcm(config->format) &&
+                             is_named_stream_defined(adev->cm, LOW_LATENCY_STREAM);
+    const struct hw_stream *hw = low_latency ? get_named_stream(adev->cm, LOW_LATENCY_STREAM)
+                                             : get_stream(adev->cm, devices, flags, config);
     if (!hw) {
         ALOGE("No suitable output stream for devices=0x%x flags=0x%x format=0x%x",
               devices, flags, config->format);
@@ -2467,6 +2528,7 @@ static int adev_open_output_stream_v3(struct audio_hw_device *dev,
 
     out.common->dev = adev;
     out.common->hw = hw;
+    out.common->low_latency = low_latency;
     ret = do_init_out_common(out.common, config, devices);
     if (ret < 0) {
         goto err_open;
